@@ -96,6 +96,7 @@ pub struct Attention {
     wv: Linear, // create Value
     wo: Linear, // combine heads back
     n_heads: usize,
+    n_kv_heads: usize,
     head_dim: usize,
     rope: RotaryEmbedding,
 }
@@ -113,9 +114,9 @@ impl Attention {
     pub fn new(cfg: &Config, vb: VarBuilder) -> candle_core::Result<Self> {
         let head_dim = cfg.dim / cfg.n_heads;
 
-        let wq = candle_nn::linear(cfg.dim, cfg.dim, vb.pp("wq"))?;
-        let wk = candle_nn::linear(cfg.dim, cfg.dim, vb.pp("wk"))?;
-        let wv = candle_nn::linear(cfg.dim, cfg.dim, vb.pp("wv"))?;
+        let wq = candle_nn::linear(cfg.dim, cfg.n_heads * head_dim, vb.pp("wq"))?;
+        let wk = candle_nn::linear(cfg.dim, cfg.n_kv_heads * head_dim, vb.pp("wk"))?;
+        let wv = candle_nn::linear(cfg.dim, cfg.n_kv_heads * head_dim, vb.pp("wv"))?;
         let wo = candle_nn::linear(cfg.dim, cfg.dim, vb.pp("wo"))?;
 
         Ok(Self {
@@ -124,6 +125,7 @@ impl Attention {
             wv,
             wo,
             n_heads: cfg.n_heads,
+            n_kv_heads: cfg.n_kv_heads,
             head_dim,
             rope: RotaryEmbedding::new(head_dim, cfg.max_seq_len, &Device::Cpu)?,
         })
@@ -134,9 +136,10 @@ impl Attention {
         let k = self.wk.forward(x)?;
         let v = self.wv.forward(x)?;
 
-        let qr = self.reshape(q)?;
-        let kr = self.reshape(k)?;
-        let vr = self.reshape(v)?;
+        let n_rep = self.n_heads / self.n_kv_heads;
+        let qr = self.reshape(q, self.n_heads)?;
+        let kr = Attention::repeat_kv(self.reshape(k, self.n_kv_heads)?, n_rep)?;
+        let vr = Attention::repeat_kv(self.reshape(v, self.n_kv_heads)?, n_rep)?;
 
         let kt = self.rope.apply(&kr)?.transpose(2, 3)?;
         let scores = self.rope.apply(&qr)?.matmul(&kt)?;
@@ -149,6 +152,17 @@ impl Attention {
         return self.wo.forward(&output);
     }
 
+    fn repeat_kv(t: Tensor, n_rep: usize) -> candle_core::Result<Tensor> {
+        if n_rep == 1 {
+            return Ok(t);
+        }
+        let (b, n_kv_heads, s, head_dim) = t.dims4()?;
+        // Stretch and reshape to [B, n_kv_heads * n_rep, S, head_dim]
+        t.unsqueeze(2)?
+            .expand((b, n_kv_heads, n_rep, s, head_dim))?
+            .reshape((b, n_kv_heads * n_rep, s, head_dim))
+    }
+
     fn reshape_back(&self, t: Tensor) -> candle_core::Result<Tensor> {
         let (batch, heads, seq, head_dim) = t.dims4()?;
         return t
@@ -156,10 +170,10 @@ impl Attention {
             .reshape((batch, seq, heads * head_dim));
     }
 
-    fn reshape(&self, t: Tensor) -> candle_core::Result<Tensor> {
+    fn reshape(&self, t: Tensor, num_heads: usize) -> candle_core::Result<Tensor> {
         let (batch, seq, _dim) = t.dims3()?;
         return t
-            .reshape((batch, seq, self.n_heads, self.head_dim))?
+            .reshape((batch, seq, num_heads, self.head_dim))?
             .permute((0, 2, 1, 3));
     }
 }
