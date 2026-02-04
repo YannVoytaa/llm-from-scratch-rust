@@ -6,6 +6,41 @@ use candle_nn::{
     ops::{silu, softmax},
 };
 
+pub struct Model {
+    token_embedding: candle_nn::Embedding,
+    layers: Vec<Block>,
+    norm: RMSNorm,
+    output: Linear,
+}
+
+impl Model {
+    pub fn new(cfg: &Config) -> candle_core::Result<Model> {
+        let vb = VarBuilder::zeros(candle_core::DType::F32, &Device::Cpu);
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for i in 0..cfg.n_layers {
+            layers.push(Block::new(cfg, vb.pp(&format!("layer.{}", i)))?);
+        }
+        return Ok(Model {
+            token_embedding: candle_nn::embedding(cfg.vocab_size, cfg.dim, vb.pp("embed"))?,
+            layers,
+            norm: RMSNorm::new(cfg.dim, vb.pp("norm"))?,
+            output: candle_nn::linear(cfg.dim, cfg.vocab_size, vb.pp("lm_head"))?,
+        });
+    }
+
+    pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        let mut res = self.token_embedding.forward(x)?;
+
+        for layer in &self.layers {
+            res = layer.forward(&res)?
+        }
+        let normalized = self.norm.forward(&res)?;
+
+        return self.output.forward(&normalized);
+    }
+}
+
+#[derive(Clone)]
 pub struct Block {
     attention: Attention,
     feed_forward: MLP,
@@ -14,12 +49,12 @@ pub struct Block {
 }
 
 impl Block {
-    pub fn new(cfg: &Config) -> candle_core::Result<Block> {
+    pub fn new(cfg: &Config, vb: VarBuilder) -> candle_core::Result<Block> {
         return Ok(Block {
-            attention: Attention::new(cfg)?,
-            feed_forward: MLP::new(cfg.dim)?,
-            attention_norm: RMSNorm::new(cfg.dim)?,
-            ffn_norm: RMSNorm::new(cfg.dim)?,
+            attention: Attention::new(cfg, vb.pp("attention"))?,
+            feed_forward: MLP::new(cfg.dim, vb.pp("feed_forward"))?,
+            attention_norm: RMSNorm::new(cfg.dim, vb.pp("attention_norm"))?,
+            ffn_norm: RMSNorm::new(cfg.dim, vb.pp("ffn_norm"))?,
         });
     }
 
@@ -31,6 +66,7 @@ impl Block {
     }
 }
 
+#[derive(Clone)]
 pub struct MLP {
     gate_proj: Linear,
     up_proj: Linear,
@@ -38,12 +74,11 @@ pub struct MLP {
 }
 
 impl MLP {
-    pub fn new(dim: usize) -> candle_core::Result<MLP> {
-        let vb = VarBuilder::zeros(candle_core::DType::F32, &Device::Cpu);
+    pub fn new(dim: usize, vb: VarBuilder) -> candle_core::Result<MLP> {
         return Ok(MLP {
-            gate_proj: candle_nn::linear(dim, 4 * dim, vb.clone())?,
-            up_proj: candle_nn::linear(dim, 4 * dim, vb.clone())?,
-            down_proj: candle_nn::linear(4 * dim, dim, vb.clone())?,
+            gate_proj: candle_nn::linear(dim, 4 * dim, vb.pp("gate"))?,
+            up_proj: candle_nn::linear(dim, 4 * dim, vb.pp("up"))?,
+            down_proj: candle_nn::linear(4 * dim, dim, vb.pp("down"))?,
         });
     }
 
@@ -57,6 +92,7 @@ impl MLP {
     }
 }
 
+#[derive(Clone)]
 pub struct Attention {
     wq: Linear, // create Query
     wk: Linear, // create Key
@@ -77,14 +113,13 @@ pub struct Config {
 }
 
 impl Attention {
-    pub fn new(cfg: &Config) -> candle_core::Result<Self> {
+    pub fn new(cfg: &Config, vb: VarBuilder) -> candle_core::Result<Self> {
         let head_dim = cfg.dim / cfg.n_heads;
 
-        let vb = VarBuilder::zeros(candle_core::DType::F32, &candle_core::Device::Cpu);
-        let wq = candle_nn::linear(cfg.dim, cfg.dim, vb.clone())?;
-        let wk = candle_nn::linear(cfg.dim, cfg.dim, vb.clone())?;
-        let wv = candle_nn::linear(cfg.dim, cfg.dim, vb.clone())?;
-        let wo = candle_nn::linear(cfg.dim, cfg.dim, vb)?;
+        let wq = candle_nn::linear(cfg.dim, cfg.dim, vb.pp("wq"))?;
+        let wk = candle_nn::linear(cfg.dim, cfg.dim, vb.pp("wk"))?;
+        let wv = candle_nn::linear(cfg.dim, cfg.dim, vb.pp("wv"))?;
+        let wo = candle_nn::linear(cfg.dim, cfg.dim, vb.pp("wo"))?;
 
         Ok(Self {
             wq,
@@ -132,6 +167,7 @@ impl Attention {
     }
 }
 
+#[derive(Clone)]
 pub struct RotaryEmbedding {
     cos: Tensor,
     sin: Tensor,
@@ -180,6 +216,7 @@ impl RotaryEmbedding {
     }
 }
 
+#[derive(Clone)]
 pub struct RMSNorm {
     weight: Tensor,
     eps: f64,
@@ -200,13 +237,13 @@ impl Default for RMSNormProps {
 }
 
 impl RMSNorm {
-    pub fn new(dim: usize) -> candle_core::Result<RMSNorm> {
-        return RMSNorm::from(dim, RMSNormProps::default());
+    pub fn new(dim: usize, vb: VarBuilder) -> candle_core::Result<RMSNorm> {
+        return RMSNorm::from(dim, vb, RMSNormProps::default());
     }
 
-    pub fn from(dim: usize, props: RMSNormProps) -> candle_core::Result<RMSNorm> {
+    pub fn from(dim: usize, vb: VarBuilder, props: RMSNormProps) -> candle_core::Result<RMSNorm> {
         return Ok(RMSNorm {
-            weight: Tensor::ones(dim, candle_core::DType::F32, &props.device)?,
+            weight: vb.get(dim, "weight")?,
             eps: props.eps,
         });
     }
