@@ -15,13 +15,21 @@ impl Model {
     pub fn new(cfg: &Config, vb: VarBuilder) -> candle_core::Result<Model> {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
-            layers.push(Block::new(cfg, vb.pp(&format!("layer.{}", i)))?);
+            layers.push(Block::new(cfg, vb.pp(&format!("model.layers.{}", i)))?);
         }
         return Ok(Model {
-            token_embedding: candle_nn::embedding(cfg.vocab_size, cfg.dim, vb.pp("embed"))?,
+            token_embedding: candle_nn::embedding(
+                cfg.vocab_size,
+                cfg.dim,
+                vb.pp("model.embed_tokens"),
+            )?,
             layers,
-            norm: RMSNorm::new(cfg.dim, vb.pp("norm"))?,
-            output: candle_nn::linear(cfg.dim, cfg.vocab_size, vb.pp("lm_head"))?,
+            norm: RMSNorm::new(cfg.dim, vb.pp("model.norm"))?,
+            output: candle_nn::linear_no_bias(
+                cfg.dim,
+                cfg.vocab_size,
+                vb.pp("model.embed_tokens"),
+            )?,
         });
     }
 
@@ -48,10 +56,10 @@ pub struct Block {
 impl Block {
     pub fn new(cfg: &Config, vb: VarBuilder) -> candle_core::Result<Block> {
         return Ok(Block {
-            attention: Attention::new(cfg, vb.pp("attention"))?,
-            feed_forward: MLP::new(cfg.dim, vb.pp("feed_forward"))?,
-            attention_norm: RMSNorm::new(cfg.dim, vb.pp("attention_norm"))?,
-            ffn_norm: RMSNorm::new(cfg.dim, vb.pp("ffn_norm"))?,
+            attention: Attention::new(cfg, vb.pp("self_attn"))?,
+            feed_forward: MLP::new(cfg, vb.pp("mlp"))?,
+            attention_norm: RMSNorm::new(cfg.dim, vb.pp("input_layernorm"))?,
+            ffn_norm: RMSNorm::new(cfg.dim, vb.pp("post_attention_layernorm"))?,
         });
     }
 
@@ -71,11 +79,12 @@ pub struct MLP {
 }
 
 impl MLP {
-    pub fn new(dim: usize, vb: VarBuilder) -> candle_core::Result<MLP> {
+    pub fn new(cfg: &Config, vb: VarBuilder) -> candle_core::Result<MLP> {
+        let dim = cfg.dim;
         return Ok(MLP {
-            gate_proj: candle_nn::linear(dim, 4 * dim, vb.pp("gate"))?,
-            up_proj: candle_nn::linear(dim, 4 * dim, vb.pp("up"))?,
-            down_proj: candle_nn::linear(4 * dim, dim, vb.pp("down"))?,
+            gate_proj: candle_nn::linear_no_bias(dim, cfg.intermediate_size, vb.pp("gate_proj"))?,
+            up_proj: candle_nn::linear_no_bias(dim, cfg.intermediate_size, vb.pp("up_proj"))?,
+            down_proj: candle_nn::linear_no_bias(cfg.intermediate_size, dim, vb.pp("down_proj"))?,
         });
     }
 
@@ -108,16 +117,17 @@ pub struct Config {
     pub n_kv_heads: usize, // Number of Key/Value heads (for GQA)
     pub vocab_size: usize, // How many tokens are in our tokenizer
     pub max_seq_len: usize,
+    pub intermediate_size: usize,
 }
 
 impl Attention {
     pub fn new(cfg: &Config, vb: VarBuilder) -> candle_core::Result<Self> {
         let head_dim = cfg.dim / cfg.n_heads;
 
-        let wq = candle_nn::linear(cfg.dim, cfg.n_heads * head_dim, vb.pp("wq"))?;
-        let wk = candle_nn::linear(cfg.dim, cfg.n_kv_heads * head_dim, vb.pp("wk"))?;
-        let wv = candle_nn::linear(cfg.dim, cfg.n_kv_heads * head_dim, vb.pp("wv"))?;
-        let wo = candle_nn::linear(cfg.dim, cfg.dim, vb.pp("wo"))?;
+        let wq = candle_nn::linear_no_bias(cfg.dim, cfg.n_heads * head_dim, vb.pp("q_proj"))?;
+        let wk = candle_nn::linear_no_bias(cfg.dim, cfg.n_kv_heads * head_dim, vb.pp("k_proj"))?;
+        let wv = candle_nn::linear_no_bias(cfg.dim, cfg.n_kv_heads * head_dim, vb.pp("v_proj"))?;
+        let wo = candle_nn::linear_no_bias(cfg.dim, cfg.dim, vb.pp("o_proj"))?;
 
         Ok(Self {
             wq,
@@ -143,7 +153,7 @@ impl Attention {
 
         let kt = self.rope.apply(&kr)?.transpose(2, 3)?;
         let scores = self.rope.apply(&qr)?.matmul(&kt)?;
-        let scores = (scores / (self.head_dim as f64).sqrt())?;
+        let scores = scores.affine(1.0 / (self.head_dim as f32).sqrt() as f64, 0.0)?;
 
         let probs = softmax(&scores, scores.dims().len() - 1)?;
         let output = probs.matmul(&vr)?;
