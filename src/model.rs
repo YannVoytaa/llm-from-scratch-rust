@@ -155,6 +155,14 @@ impl Attention {
         let scores = self.rope.apply(&qr)?.matmul(&kt)?;
         let scores = scores.affine(1.0 / (self.head_dim as f32).sqrt() as f64, 0.0)?;
 
+        // Causal Masking: ensure tokens only attend to the past
+        let seq_len = qr.dim(2)?;
+        let mask: Vec<f32> = (0..seq_len)
+            .flat_map(|i| (0..seq_len).map(move |j| if j > i { f32::NEG_INFINITY } else { 0.0f32 }))
+            .collect();
+        let mask = Tensor::new(mask.as_slice(), x.device())?.reshape((1, 1, seq_len, seq_len))?;
+        let scores = scores.broadcast_add(&mask)?;
+
         let probs = softmax(&scores, scores.dims().len() - 1)?;
         let output = probs.matmul(&vr)?;
 

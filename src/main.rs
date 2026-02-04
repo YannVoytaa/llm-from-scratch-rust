@@ -47,7 +47,7 @@ fn main() -> anyhow::Result<()> {
         let text = tokenizer
             .decode(&[next_token], true)
             .map_err(anyhow::Error::msg)?;
-        print!("{} ", text);
+        print!("{}", text); // outputs: ", there was a curious little girl named Lily. She loved exploring her backyard and playing with her friends"
         std::io::Write::flush(&mut std::io::stdout())?;
     }
 
