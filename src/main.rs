@@ -8,7 +8,7 @@ fn main() -> anyhow::Result<()> {
     let mlp = MLP::new(dim)?;
 
     // Input: [Batch: 1, Seq: 10, Dim: 128]
-    let x = Tensor::ones((1, 10, dim), candle_core::DType::F64, &Device::Cpu)?;
+    let x = Tensor::ones((1, 10, dim), candle_core::DType::F32, &Device::Cpu)?;
 
     let y = mlp.forward(&x)?;
     println!("MLP Input shape: {:?}", x.shape());

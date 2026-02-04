@@ -6,6 +6,31 @@ use candle_nn::{
     ops::{silu, softmax},
 };
 
+pub struct Block {
+    attention: Attention,
+    feed_forward: MLP,
+    attention_norm: RMSNorm,
+    ffn_norm: RMSNorm,
+}
+
+impl Block {
+    pub fn new(cfg: &Config) -> candle_core::Result<Block> {
+        return Ok(Block {
+            attention: Attention::new(cfg)?,
+            feed_forward: MLP::new(cfg.dim)?,
+            attention_norm: RMSNorm::new(cfg.dim)?,
+            ffn_norm: RMSNorm::new(cfg.dim)?,
+        });
+    }
+
+    pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        let h = (x + self.attention.forward(&self.attention_norm.forward(x)?)?)?;
+
+        let out = self.feed_forward.forward(&self.ffn_norm.forward(&h)?)? + h;
+        return out;
+    }
+}
+
 pub struct MLP {
     gate_proj: Linear,
     up_proj: Linear,
@@ -14,7 +39,7 @@ pub struct MLP {
 
 impl MLP {
     pub fn new(dim: usize) -> candle_core::Result<MLP> {
-        let vb = VarBuilder::zeros(candle_core::DType::F64, &Device::Cpu);
+        let vb = VarBuilder::zeros(candle_core::DType::F32, &Device::Cpu);
         return Ok(MLP {
             gate_proj: candle_nn::linear(dim, 4 * dim, vb.clone())?,
             up_proj: candle_nn::linear(dim, 4 * dim, vb.clone())?,
@@ -55,7 +80,7 @@ impl Attention {
     pub fn new(cfg: &Config) -> candle_core::Result<Self> {
         let head_dim = cfg.dim / cfg.n_heads;
 
-        let vb = VarBuilder::zeros(candle_core::DType::F64, &candle_core::Device::Cpu);
+        let vb = VarBuilder::zeros(candle_core::DType::F32, &candle_core::Device::Cpu);
         let wq = candle_nn::linear(cfg.dim, cfg.dim, vb.clone())?;
         let wk = candle_nn::linear(cfg.dim, cfg.dim, vb.clone())?;
         let wv = candle_nn::linear(cfg.dim, cfg.dim, vb.clone())?;
@@ -181,7 +206,7 @@ impl RMSNorm {
 
     pub fn from(dim: usize, props: RMSNormProps) -> candle_core::Result<RMSNorm> {
         return Ok(RMSNorm {
-            weight: Tensor::ones(dim, candle_core::DType::F64, &props.device)?,
+            weight: Tensor::ones(dim, candle_core::DType::F32, &props.device)?,
             eps: props.eps,
         });
     }
