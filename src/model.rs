@@ -180,8 +180,8 @@ impl Attention {
         let vr = self.reshape(v, self.n_kv_heads)?;
 
         let qr = self.rope.apply(&qr, pos)?;
-        let mut kr = self.rope.apply(&kr, pos)?;
-        let mut vr = vr;
+        let kr = self.rope.apply(&kr, pos)?;
+        let vr = vr;
 
         // KV Cache Logic
         let (kr, vr) = match cache.take() {
@@ -199,23 +199,27 @@ impl Attention {
         let vr = Attention::repeat_kv(vr, n_rep)?;
 
         let kt = kr.transpose(2, 3)?;
-        let scores = qr.matmul(&kt)?;
-        let scores = scores.affine(1.0 / (self.head_dim as f32).sqrt() as f64, 0.0)?;
+        let mut scores = qr
+            .matmul(&kt)?
+            .affine(1.0 / (self.head_dim as f32).sqrt() as f64, 0.0)?;
 
-        let seq_len = qr.dim(2)?;
-        let mask: Vec<f32> = (0..seq_len)
-            .flat_map(|i| {
-                (0..seq_len).map(move |j| {
-                    if j + pos > i + pos {
-                        f32::NEG_INFINITY
-                    } else {
-                        0.0f32
-                    }
+        let q_len = qr.dim(2)?;
+        let k_len = kr.dim(2)?;
+        if q_len > 1 {
+            let mask: Vec<f32> = (0..q_len)
+                .flat_map(|i| {
+                    (0..k_len).map(move |j| {
+                        if j > pos + i {
+                            f32::NEG_INFINITY
+                        } else {
+                            0.0f32
+                        }
+                    })
                 })
-            })
-            .collect();
-        let mask = Tensor::new(mask.as_slice(), x.device())?.reshape((1, 1, seq_len, seq_len))?;
-        let scores = scores.broadcast_add(&mask)?;
+                .collect();
+            let mask = Tensor::new(mask.as_slice(), x.device())?.reshape((1, 1, q_len, k_len))?;
+            scores = scores.broadcast_add(&mask)?;
+        }
 
         let probs = softmax(&scores, scores.dims().len() - 1)?;
         let output = probs.matmul(&vr)?;

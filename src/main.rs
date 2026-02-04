@@ -1,8 +1,9 @@
 mod model;
+mod training;
 use std::time::Instant;
 
-use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::VarBuilder;
+use candle_core::{DType, Device, Tensor};
+use candle_nn::{Optimizer, VarBuilder};
 
 use crate::model::{Config, Model};
 
@@ -18,58 +19,60 @@ fn main() -> anyhow::Result<()> {
         intermediate_size: 1536,
     };
 
-    // 1. Point to the real file
-    let safetensors_path = "model.safetensors"; // load from https://huggingface.co/HuggingFaceTB/SmolLM-135M/resolve/main/model.safetensors?download=true
-    // 3. Initialize Model
-    let weights = unsafe {
-        VarBuilder::from_mmaped_safetensors(&[safetensors_path], DType::F32, &Device::Cpu)?
-    };
-    let model = Model::new(&cfg, weights)?;
+    // 1. Setup Trainable Weights (VarMap)
+    let mut varmap = candle_nn::VarMap::new();
+    let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
 
-    println!("Initializing model: {:?}", start.elapsed());
+    // 2. Initialize Model (This populates varmap with variables)
+    let model = Model::new(&cfg, vb)?;
+
+    // 3. Load actual weight values into those variables
+    varmap.load("model.safetensors")?;
+    println!("Initializing model (trainable): {:?}", start.elapsed());
 
     // 4. Load Tokenizer
     let tokenizer =
         tokenizers::Tokenizer::from_file("tokenizer.json").map_err(anyhow::Error::msg)?;
 
     println!("Initializing tokenizer: {:?}", start.elapsed());
-    // 5. THE GENERATION LOOP
-    println!("Starting generation...");
-    let prompt = "Once upon a time";
-    let encoding = tokenizer.encode(prompt, true).map_err(anyhow::Error::msg)?;
-    let mut current_tokens = encoding.get_ids().to_vec();
+    // 5. THE TRAINING LOOP (Fine-tuning test)
+    println!("Starting training test...");
 
-    // Initialize empty cache
-    let mut cache = crate::model::Cache::new(cfg.n_layers);
-    let mut pos = 0;
+    // We'll try to "overfit" the model on this specific sentence
+    let train_prompt = "The rust programming language is known for its memory safety.";
+    let encoding = tokenizer
+        .encode(train_prompt, true)
+        .map_err(anyhow::Error::msg)?;
+    let ids = encoding.get_ids();
 
-    for _i in 0..40 {
-        let input = {
-            let input_ids = if pos == 0 {
-                current_tokens.as_slice() // Feed the whole prompt first
-            } else {
-                &current_tokens[current_tokens.len() - 1..] // Then just the last token
-            };
-            Tensor::new(input_ids, &Device::Cpu)?.unsqueeze(0)?
-        };
+    // Preparation: Input = tokens 0..N-1, Targets = tokens 1..N
+    let input_ids = &ids[0..ids.len() - 1];
+    let target_ids = &ids[1..ids.len()];
 
-        let logits = model.forward(&input, pos, &mut cache)?;
+    let input_tensor = Tensor::new(input_ids, &Device::Cpu)?.unsqueeze(0)?;
+    let target_tensor = Tensor::new(target_ids, &Device::Cpu)?.unsqueeze(0)?;
 
-        let last_logit = logits.i((0, logits.dim(1)? - 1, ..))?;
-        let next_token = last_logit.argmax(0)?.to_scalar::<u32>()?;
+    // Setup Optimizer
+    let params = candle_nn::ParamsAdamW {
+        lr: 1e-4,
+        ..Default::default()
+    };
+    let mut opt = candle_nn::AdamW::new(varmap.all_vars(), params)?;
 
-        // Update pos BEFORE pushing the new token
-        pos += input.dim(1)?;
-        current_tokens.push(next_token);
+    for epoch in 1..=5 {
+        // Clear cache for each training step!
+        let mut train_cache = crate::model::Cache::new(cfg.n_layers);
 
-        // Decode the new token immediately
-        let text = tokenizer
-            .decode(&[next_token], true)
-            .map_err(anyhow::Error::msg)?;
-        print!("{}", text);
-        std::io::Write::flush(&mut std::io::stdout())?;
+        let logits = model.forward(&input_tensor, 0, &mut train_cache)?;
+        let loss = crate::training::cross_entropy(&logits, &target_tensor)?;
+
+        // Backprop
+        opt.backward_step(&loss)?;
+
+        println!("Epoch {}: Loss = {:?}", epoch, loss.to_vec0::<f32>()?);
     }
-    println!("\n\nfinished generating: {:?}", start.elapsed());
+
+    println!("Training test complete. Weights updated!");
 
     Ok(())
 }
