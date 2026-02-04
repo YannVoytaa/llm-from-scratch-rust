@@ -1,19 +1,26 @@
 mod model;
 use candle_core::{Device, Tensor};
 
-use crate::model::RMSNorm;
+use crate::model::{Attention, Config};
 
 fn main() -> anyhow::Result<()> {
-    let norm = RMSNorm::new(3)?;
-    let x = Tensor::new(&[10.0, 20.0, 30.0], &Device::Cpu)?;
-    let y = norm.forward(&x)?;
+    let cfg = Config {
+        dim: 128, // Small for testing
+        n_layers: 1,
+        n_heads: 4,
+        n_kv_heads: 4,
+        vocab_size: 32000,
+        max_seq_len: 2048,
+    };
 
-    // Square: 10^2 + 20^2 + 30^2 = 1400
-    // Mean: 1400 / 3 ~ 466.67
-    // Root (RMS): \sqrt{466.67} ~ 21.60
-    // Final Vector: [10/21.6, 20/21.6, 30/21.6] ~ [0.463, 0.926, 1.389]
+    let attn = Attention::new(&cfg)?;
 
-    println!("{:?}", y.to_vec1::<f64>()?); // [0.4629100449265253, 0.9258200898530506, 1.388730134779576]
+    // Create a dummy input: [Batch: 1, Seq: 10, Dim: 128]
+    let x = Tensor::ones((1, 10, 128), candle_core::DType::F64, &Device::Cpu)?;
+
+    let y = attn.forward(&x)?;
+    println!("Input shape: {:?}", x.shape());
+    println!("Output shape: {:?}", y.shape());
 
     Ok(())
 }
