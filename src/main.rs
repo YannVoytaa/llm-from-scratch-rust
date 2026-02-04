@@ -1,5 +1,6 @@
 mod model;
-use candle_core::{Device, Tensor};
+use candle_core::{DType, Device, IndexOp, Tensor};
+use candle_nn::VarBuilder;
 
 use crate::model::{Config, Model};
 
@@ -13,15 +14,30 @@ fn main() -> anyhow::Result<()> {
         max_seq_len: 2048,
     };
 
-    let model = Model::new(&cfg)?;
+    // 3. Initialize Model (Using zeros for now to test the loop)
+    let vb = VarBuilder::zeros(DType::F32, &Device::Cpu);
+    let model = Model::new(&cfg, vb)?;
 
-    let tokens = Tensor::new(&[[1u32, 5, 10, 15, 20]], &Device::Cpu)?;
+    // 4. THE GENERATION LOOP (The "Autoregressive" part)
+    println!("Starting generation...");
+    let mut current_tokens = vec![1u32, 5, 10]; // Our starting prompt
 
-    let logits = model.forward(&tokens)?;
+    for _i in 0..10 {
+        let seq_len = current_tokens.len();
+        let input = Tensor::new(current_tokens.as_slice(), &Device::Cpu)?.reshape((1, seq_len))?;
+        let logits = model.forward(&input)?;
 
-    println!("Input shape:  {:?}", tokens.shape());
-    println!("Output shape: {:?}", logits.shape());
-    // Expect: [1, 5, 32000] (1 batch, 5 tokens, scores for 32k words)
+        // Get the scores for the VERY LAST token produced: [Batch, Seq, Vocab]
+        let last_logit = logits.i((0, seq_len - 1, ..))?;
+
+        // Pick the word with the highest score (Greedy Search)
+        let next_token = last_logit.argmax(0)?.to_scalar::<u32>()?;
+
+        println!("Predicted next token ID: {}", next_token);
+        current_tokens.push(next_token);
+    }
+
+    println!("Full sequence: {:?}", current_tokens);
 
     Ok(())
 }

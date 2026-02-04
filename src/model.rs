@@ -1,5 +1,3 @@
-use std::ops::Div;
-
 use candle_core::{D, Device, Tensor};
 use candle_nn::{
     Linear, Module, VarBuilder,
@@ -14,8 +12,7 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(cfg: &Config) -> candle_core::Result<Model> {
-        let vb = VarBuilder::zeros(candle_core::DType::F32, &Device::Cpu);
+    pub fn new(cfg: &Config, vb: VarBuilder) -> candle_core::Result<Model> {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             layers.push(Block::new(cfg, vb.pp(&format!("layer.{}", i)))?);
@@ -143,7 +140,7 @@ impl Attention {
 
         let kt = self.rope.apply(&kr)?.transpose(2, 3)?;
         let scores = self.rope.apply(&qr)?.matmul(&kt)?;
-        let scores = scores.div((self.head_dim as f64).sqrt())?;
+        let scores = (scores / (self.head_dim as f64).sqrt())?;
 
         let probs = softmax(&scores, scores.dims().len() - 1)?;
         let output = probs.matmul(&vr)?;
@@ -219,18 +216,18 @@ impl RotaryEmbedding {
 #[derive(Clone)]
 pub struct RMSNorm {
     weight: Tensor,
-    eps: f64,
+    eps: f32,
 }
 
 pub struct RMSNormProps {
-    eps: f64,
+    eps: f32,
     device: candle_core::Device,
 }
 
 impl Default for RMSNormProps {
     fn default() -> Self {
         return RMSNormProps {
-            eps: 1e-5,
+            eps: 1e-5f32,
             device: candle_core::Device::Cpu,
         };
     }
@@ -251,7 +248,7 @@ impl RMSNorm {
     pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         let sqr = x.sqr()?;
         let mean = sqr.mean_keepdim(x.dims().len() - 1)?;
-        let mean = (mean + self.eps)?;
+        let mean = mean.affine(1.0, self.eps as f64)?;
         let rms = mean.sqrt()?;
         let normalized = x.broadcast_div(&rms)?;
 
