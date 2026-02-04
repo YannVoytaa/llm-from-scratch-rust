@@ -1,10 +1,13 @@
 mod model;
+use std::time::Instant;
+
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
 
 use crate::model::{Config, Model};
 
 fn main() -> anyhow::Result<()> {
+    let start = Instant::now();
     let cfg = Config {
         dim: 576,
         n_layers: 30,
@@ -23,35 +26,50 @@ fn main() -> anyhow::Result<()> {
     };
     let model = Model::new(&cfg, weights)?;
 
+    println!("Initializing model: {:?}", start.elapsed());
+
     // 4. Load Tokenizer
     let tokenizer =
         tokenizers::Tokenizer::from_file("tokenizer.json").map_err(anyhow::Error::msg)?;
 
+    println!("Initializing tokenizer: {:?}", start.elapsed());
     // 5. THE GENERATION LOOP
     println!("Starting generation...");
     let prompt = "Once upon a time";
     let encoding = tokenizer.encode(prompt, true).map_err(anyhow::Error::msg)?;
     let mut current_tokens = encoding.get_ids().to_vec();
 
-    for _i in 0..20 {
-        let seq_len = current_tokens.len();
-        let input = Tensor::new(current_tokens.as_slice(), &Device::Cpu)?.reshape((1, seq_len))?;
-        let logits = model.forward(&input)?;
+    // Initialize empty cache
+    let mut cache = crate::model::Cache::new(cfg.n_layers);
+    let mut pos = 0;
 
-        let last_logit = logits.i((0, seq_len - 1, ..))?;
+    for _i in 0..40 {
+        let input = {
+            let input_ids = if pos == 0 {
+                current_tokens.as_slice() // Feed the whole prompt first
+            } else {
+                &current_tokens[current_tokens.len() - 1..] // Then just the last token
+            };
+            Tensor::new(input_ids, &Device::Cpu)?.unsqueeze(0)?
+        };
+
+        let logits = model.forward(&input, pos, &mut cache)?;
+
+        let last_logit = logits.i((0, logits.dim(1)? - 1, ..))?;
         let next_token = last_logit.argmax(0)?.to_scalar::<u32>()?;
 
+        // Update pos BEFORE pushing the new token
+        pos += input.dim(1)?;
         current_tokens.push(next_token);
 
         // Decode the new token immediately
         let text = tokenizer
             .decode(&[next_token], true)
             .map_err(anyhow::Error::msg)?;
-        print!("{}", text); // outputs: ", there was a curious little girl named Lily. She loved exploring her backyard and playing with her friends"
+        print!("{}", text);
         std::io::Write::flush(&mut std::io::stdout())?;
     }
-
-    println!("\n\nFull sequence: {:?}", current_tokens);
+    println!("\n\nfinished generating: {:?}", start.elapsed());
 
     Ok(())
 }

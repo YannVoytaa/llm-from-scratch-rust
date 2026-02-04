@@ -4,6 +4,18 @@ use candle_nn::{
     ops::{silu, softmax},
 };
 
+pub struct Cache {
+    pub kv: Vec<Option<(Tensor, Tensor)>>,
+}
+
+impl Cache {
+    pub fn new(n_layers: usize) -> Self {
+        Self {
+            kv: vec![None; n_layers],
+        }
+    }
+}
+
 pub struct Model {
     token_embedding: candle_nn::Embedding,
     layers: Vec<Block>,
@@ -33,11 +45,16 @@ impl Model {
         });
     }
 
-    pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        pos: usize,
+        cache: &mut Cache,
+    ) -> candle_core::Result<Tensor> {
         let mut res = self.token_embedding.forward(x)?;
 
-        for layer in &self.layers {
-            res = layer.forward(&res)?
+        for (i, layer) in self.layers.iter().enumerate() {
+            res = layer.forward(&res, pos, &mut cache.kv[i])?
         }
         let normalized = self.norm.forward(&res)?;
 
@@ -63,8 +80,15 @@ impl Block {
         });
     }
 
-    pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let h = (x + self.attention.forward(&self.attention_norm.forward(x)?)?)?;
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        pos: usize,
+        cache: &mut Option<(Tensor, Tensor)>,
+    ) -> candle_core::Result<Tensor> {
+        let h = (x + self
+            .attention
+            .forward(&self.attention_norm.forward(x)?, pos, cache)?)?;
 
         let out = self.feed_forward.forward(&self.ffn_norm.forward(&h)?)? + h;
         return out;
@@ -141,24 +165,54 @@ impl Attention {
         })
     }
 
-    pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        pos: usize,
+        cache: &mut Option<(Tensor, Tensor)>,
+    ) -> candle_core::Result<Tensor> {
         let q = self.wq.forward(x)?;
         let k = self.wk.forward(x)?;
         let v = self.wv.forward(x)?;
 
-        let n_rep = self.n_heads / self.n_kv_heads;
         let qr = self.reshape(q, self.n_heads)?;
-        let kr = Attention::repeat_kv(self.reshape(k, self.n_kv_heads)?, n_rep)?;
-        let vr = Attention::repeat_kv(self.reshape(v, self.n_kv_heads)?, n_rep)?;
+        let kr = self.reshape(k, self.n_kv_heads)?;
+        let vr = self.reshape(v, self.n_kv_heads)?;
 
-        let kt = self.rope.apply(&kr)?.transpose(2, 3)?;
-        let scores = self.rope.apply(&qr)?.matmul(&kt)?;
+        let qr = self.rope.apply(&qr, pos)?;
+        let mut kr = self.rope.apply(&kr, pos)?;
+        let mut vr = vr;
+
+        // KV Cache Logic
+        let (kr, vr) = match cache.take() {
+            Some((prev_k, prev_v)) => {
+                let k = Tensor::cat(&[prev_k, kr], 2)?;
+                let v = Tensor::cat(&[prev_v, vr], 2)?;
+                (k, v)
+            }
+            None => (kr, vr),
+        };
+        *cache = Some((kr.clone(), vr.clone()));
+
+        let n_rep = self.n_heads / self.n_kv_heads;
+        let kr = Attention::repeat_kv(kr, n_rep)?;
+        let vr = Attention::repeat_kv(vr, n_rep)?;
+
+        let kt = kr.transpose(2, 3)?;
+        let scores = qr.matmul(&kt)?;
         let scores = scores.affine(1.0 / (self.head_dim as f32).sqrt() as f64, 0.0)?;
 
-        // Causal Masking: ensure tokens only attend to the past
         let seq_len = qr.dim(2)?;
         let mask: Vec<f32> = (0..seq_len)
-            .flat_map(|i| (0..seq_len).map(move |j| if j > i { f32::NEG_INFINITY } else { 0.0f32 }))
+            .flat_map(|i| {
+                (0..seq_len).map(move |j| {
+                    if j + pos > i + pos {
+                        f32::NEG_INFINITY
+                    } else {
+                        0.0f32
+                    }
+                })
+            })
             .collect();
         let mask = Tensor::new(mask.as_slice(), x.device())?.reshape((1, 1, seq_len, seq_len))?;
         let scores = scores.broadcast_add(&mask)?;
@@ -235,10 +289,10 @@ impl RotaryEmbedding {
         Tensor::cat(&[&x2.neg()?, &x1], D::Minus1)
     }
 
-    pub fn apply(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+    pub fn apply(&self, x: &Tensor, pos: usize) -> candle_core::Result<Tensor> {
         let seq_len = x.dim(2)?; // [Batch, Seq, Heads, HeadDim]
-        let cos = self.cos.narrow(0, 0, seq_len)?.to_dtype(x.dtype())?; // Match the current sentence length
-        let sin = self.sin.narrow(0, 0, seq_len)?.to_dtype(x.dtype())?;
+        let cos = self.cos.narrow(0, pos, seq_len)?.to_dtype(x.dtype())?; // Match the current sentence length
+        let sin = self.sin.narrow(0, pos, seq_len)?.to_dtype(x.dtype())?;
 
         // Formula: x * cos + rotate_half(x) * sin
         x.broadcast_mul(&cos)? + RotaryEmbedding::rotate_half(x)?.broadcast_mul(&sin)?
