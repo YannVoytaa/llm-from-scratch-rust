@@ -1,14 +1,14 @@
 mod model;
 mod training;
-use std::time::Instant;
-
-use candle_core::{DType, Device, Tensor};
+use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Optimizer, VarBuilder};
 
 use crate::model::{Config, Model};
 
 fn main() -> anyhow::Result<()> {
-    let start = Instant::now();
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("infer");
+
     let cfg = Config {
         dim: 576,
         n_layers: 30,
@@ -23,56 +23,136 @@ fn main() -> anyhow::Result<()> {
     let mut varmap = candle_nn::VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
 
-    // 2. Initialize Model (This populates varmap with variables)
+    // 2. Initialize Model
     let model = Model::new(&cfg, vb)?;
 
-    // 3. Load actual weight values into those variables
-    varmap.load("model.safetensors")?;
-    println!("Initializing model (trainable): {:?}", start.elapsed());
+    // 3. Load weights (Prefer trained if exists, else base)
+    let trained_path = "model_trained.safetensors";
+    let base_path = "model.safetensors";
+    let path_to_load = if std::path::Path::new(trained_path).exists() {
+        println!("Loading TRAINED weights from {}...", trained_path);
+        trained_path
+    } else {
+        println!("Loading BASE weights from {}...", base_path);
+        base_path
+    };
+    varmap.load(path_to_load)?;
 
     // 4. Load Tokenizer
     let tokenizer =
         tokenizers::Tokenizer::from_file("tokenizer.json").map_err(anyhow::Error::msg)?;
 
-    println!("Initializing tokenizer: {:?}", start.elapsed());
-    // 5. THE TRAINING LOOP (Fine-tuning test)
-    println!("Starting training test...");
+    match mode {
+        "train" => train_mode(&model, &varmap, &tokenizer, &cfg)?,
+        "infer" => {
+            let prompt = args
+                .get(2)
+                .map(|s| s.as_str())
+                .unwrap_or("Once upon a time,");
+            infer_mode(&model, &tokenizer, &cfg, prompt)?;
+        }
+        _ => println!("Unknown mode: {}. Use 'train' or 'infer \"prompt\"'", mode),
+    }
 
-    // We'll try to "overfit" the model on this specific sentence
-    let train_prompt = "The rust programming language is known for its memory safety.";
-    let encoding = tokenizer
-        .encode(train_prompt, true)
-        .map_err(anyhow::Error::msg)?;
-    let ids = encoding.get_ids();
+    Ok(())
+}
 
-    // Preparation: Input = tokens 0..N-1, Targets = tokens 1..N
-    let input_ids = &ids[0..ids.len() - 1];
-    let target_ids = &ids[1..ids.len()];
+fn train_mode(
+    model: &Model,
+    varmap: &candle_nn::VarMap,
+    tokenizer: &tokenizers::Tokenizer,
+    cfg: &Config,
+) -> anyhow::Result<()> {
+    println!("Starting targeted stop-token training...");
 
-    let input_tensor = Tensor::new(input_ids, &Device::Cpu)?.unsqueeze(0)?;
-    let target_tensor = Tensor::new(target_ids, &Device::Cpu)?.unsqueeze(0)?;
+    // Examples that end with <|im_end|> (ID 2)
+    let train_set = [
+        "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\nHi there! How can I help you today?<|im_end|>",
+        "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n2 + 2 is 4.<|im_end|>",
+        "<|im_start|>user\nStop generating.<|im_end|>\n<|im_start|>assistant\nUnderstood, I will stop now.<|im_end|>",
+    ];
 
-    // Setup Optimizer
     let params = candle_nn::ParamsAdamW {
-        lr: 1e-4,
+        lr: 1e-5,
         ..Default::default()
     };
     let mut opt = candle_nn::AdamW::new(varmap.all_vars(), params)?;
 
-    for epoch in 1..=5 {
-        // Clear cache for each training step!
-        let mut train_cache = crate::model::Cache::new(cfg.n_layers);
+    for epoch in 1..=10 {
+        let mut total_loss = 0.0;
+        for &text in &train_set {
+            let encoding = tokenizer.encode(text, true).map_err(anyhow::Error::msg)?;
+            let ids = encoding.get_ids();
+            if ids.len() < 2 {
+                continue;
+            }
 
-        let logits = model.forward(&input_tensor, 0, &mut train_cache)?;
-        let loss = crate::training::cross_entropy(&logits, &target_tensor)?;
+            let input_ids = &ids[0..ids.len() - 1];
+            let target_ids = &ids[1..ids.len()];
 
-        // Backprop
-        opt.backward_step(&loss)?;
+            let input_tensor = Tensor::new(input_ids, &Device::Cpu)?.unsqueeze(0)?;
+            let target_tensor = Tensor::new(target_ids, &Device::Cpu)?.unsqueeze(0)?;
 
-        println!("Epoch {}: Loss = {:?}", epoch, loss.to_vec0::<f32>()?);
+            let mut train_cache = crate::model::Cache::new(cfg.n_layers);
+            let logits = model.forward(&input_tensor, 0, &mut train_cache)?;
+            let loss = crate::training::cross_entropy(&logits, &target_tensor)?;
+
+            opt.backward_step(&loss)?;
+            total_loss += loss.to_vec0::<f32>()?;
+        }
+        println!(
+            "Epoch {}: Avg Loss = {:.4}",
+            epoch,
+            total_loss / train_set.len() as f32
+        );
     }
 
-    println!("Training test complete. Weights updated!");
+    varmap.save("model_trained.safetensors")?;
+    println!("Weights saved to model_trained.safetensors");
+    Ok(())
+}
 
+fn infer_mode(
+    model: &Model,
+    tokenizer: &tokenizers::Tokenizer,
+    cfg: &Config,
+    prompt: &str,
+) -> anyhow::Result<()> {
+    println!("Starting inference with prompt: \"{}\"", prompt);
+    let encoding = tokenizer.encode(prompt, true).map_err(anyhow::Error::msg)?;
+    let mut current_tokens = encoding.get_ids().to_vec();
+
+    let mut cache = crate::model::Cache::new(cfg.n_layers);
+    let mut pos = 0;
+
+    for _i in 0..200 {
+        let input = {
+            let input_ids = if pos == 0 {
+                current_tokens.as_slice()
+            } else {
+                &current_tokens[current_tokens.len() - 1..]
+            };
+            Tensor::new(input_ids, &Device::Cpu)?.unsqueeze(0)?
+        };
+
+        let logits = model.forward(&input, pos, &mut cache)?;
+        let last_logit = logits.i((0, logits.dim(1)? - 1, ..))?;
+        let next_token = last_logit.argmax(0)?.to_scalar::<u32>()?;
+
+        pos += input.dim(1)?;
+        current_tokens.push(next_token);
+
+        let text = tokenizer
+            .decode(&[next_token], true)
+            .map_err(anyhow::Error::msg)?;
+        print!("{}", text);
+        std::io::Write::flush(&mut std::io::stdout())?;
+
+        if next_token == 0 || next_token == 2 || text.contains("<|im_end|>") {
+            println!("\n[STOPPED]");
+            break;
+        }
+    }
+    println!("");
     Ok(())
 }
