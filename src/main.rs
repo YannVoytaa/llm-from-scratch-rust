@@ -1,26 +1,18 @@
 mod model;
 use candle_core::{Device, Tensor};
 
-use crate::model::{Attention, Config};
+use crate::model::MLP;
 
 fn main() -> anyhow::Result<()> {
-    let cfg = Config {
-        dim: 128, // Small for testing
-        n_layers: 1,
-        n_heads: 4,
-        n_kv_heads: 4,
-        vocab_size: 32000,
-        max_seq_len: 2048,
-    };
+    let dim = 128;
+    let mlp = MLP::new(dim)?;
 
-    let attn = Attention::new(&cfg)?;
+    // Input: [Batch: 1, Seq: 10, Dim: 128]
+    let x = Tensor::ones((1, 10, dim), candle_core::DType::F64, &Device::Cpu)?;
 
-    // Create a dummy input: [Batch: 1, Seq: 10, Dim: 128]
-    let x = Tensor::ones((1, 10, 128), candle_core::DType::F64, &Device::Cpu)?;
-
-    let y = attn.forward(&x)?;
-    println!("Input shape: {:?}", x.shape());
-    println!("Output shape: {:?}", y.shape());
+    let y = mlp.forward(&x)?;
+    println!("MLP Input shape: {:?}", x.shape());
+    println!("MLP Output shape: {:?}", y.shape());
 
     Ok(())
 }

@@ -1,7 +1,36 @@
 use std::ops::Div;
 
 use candle_core::{D, Device, Tensor};
-use candle_nn::{Linear, Module, VarBuilder, ops::softmax};
+use candle_nn::{
+    Linear, Module, VarBuilder,
+    ops::{silu, softmax},
+};
+
+pub struct MLP {
+    gate_proj: Linear,
+    up_proj: Linear,
+    down_proj: Linear,
+}
+
+impl MLP {
+    pub fn new(dim: usize) -> candle_core::Result<MLP> {
+        let vb = VarBuilder::zeros(candle_core::DType::F64, &Device::Cpu);
+        return Ok(MLP {
+            gate_proj: candle_nn::linear(dim, 4 * dim, vb.clone())?,
+            up_proj: candle_nn::linear(dim, 4 * dim, vb.clone())?,
+            down_proj: candle_nn::linear(4 * dim, dim, vb.clone())?,
+        });
+    }
+
+    pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        let gate = self.gate_proj.forward(x)?;
+        let act = silu(&gate)?;
+        let data = self.up_proj.forward(x)?;
+
+        let merged = act.mul(&data)?;
+        return self.down_proj.forward(&merged);
+    }
+}
 
 pub struct Attention {
     wq: Linear, // create Query
