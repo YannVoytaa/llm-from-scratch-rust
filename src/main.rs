@@ -216,35 +216,57 @@ fn infer_mode(
 
             println!("\n[DETECTED CALL: {}]", call_tag);
 
-            // Extract ID and JSON: <call:id>{...}</call>
-            if let Some(id_start) = call_tag.find(':') {
-                if let Some(id_end) = call_tag.find('>') {
-                    let tool_id = &call_tag[id_start + 1..id_end];
-                    if let Some(json_start) = call_tag.find('{') {
-                        if let Some(json_end) = call_tag.rfind('}') {
-                            let json_str = &call_tag[json_start..=json_end];
-                            let result = match registry.execute(tool_id, json_str) {
-                                Ok(res) => format!("\n<result>{}</result>\n", res),
-                                Err(e) => format!("\n<result>Error: {}</result>\n", e),
-                            };
-
-                            print!("{}", result);
-                            raw_response.clear(); // Reset buffer for next thought
-
-                            // Tokenize result and feed back
-                            let res_tokens =
-                                tokenizer.encode(result, true).map_err(anyhow::Error::msg)?;
-                            for token in res_tokens.get_ids() {
-                                let input = Tensor::new(&[*token], &Device::Cpu)?.unsqueeze(0)?;
-                                model.forward(&input, pos, &mut cache)?;
-                                pos += 1;
-                                current_tokens.push(*token);
-                            }
-                            continue;
+            let result = if !call_tag.starts_with("<call:") {
+                // Malformed tag (e.g. <call>self.math()</call>)
+                format!(
+                    "\n<result>Error: Invalid Syntax. Expected format: <call:tool_id>{{JSON}}</call>. Available tools: {}</result>\n",
+                    registry
+                        .tools
+                        .iter()
+                        .map(|t| t.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else if let Some(id_end) = call_tag[6..].find('>') {
+                let tool_id = &call_tag[6..6 + id_end];
+                if let Some(json_start) = call_tag.find('{') {
+                    if let Some(json_end) = call_tag.rfind('}') {
+                        let json_str = &call_tag[json_start..=json_end];
+                        match registry.execute(tool_id, json_str) {
+                            Ok(res) => format!("\n<result>{}</result>\n", res),
+                            Err(e) => format!(
+                                "\n<result>Error executing '{}': {}. Ensure your JSON matches the schema.</result>\n",
+                                tool_id, e
+                            ),
                         }
+                    } else {
+                        format!(
+                            "\n<result>Error: Missing JSON arguments in <call:{}> tag.</result>\n",
+                            tool_id
+                        )
                     }
+                } else {
+                    format!(
+                        "\n<result>Error: No JSON arguments found for tool '{}'.</result>\n",
+                        tool_id
+                    )
                 }
+            } else {
+                "\n<result>Error: Malformed <call> tag.</result>\n".to_string()
+            };
+
+            print!("{}", result);
+            raw_response.clear(); // Reset buffer for next thought
+
+            // Tokenize result and feed back
+            let res_tokens = tokenizer.encode(result, true).map_err(anyhow::Error::msg)?;
+            for token in res_tokens.get_ids() {
+                let input = Tensor::new(&[*token], &Device::Cpu)?.unsqueeze(0)?;
+                model.forward(&input, pos, &mut cache)?;
+                pos += 1;
+                current_tokens.push(*token);
             }
+            continue;
         }
 
         // Buffer the text to handle split tokens (e.g. < | im | _ | end | >)

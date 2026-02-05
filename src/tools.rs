@@ -11,6 +11,7 @@ pub trait Tool {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CalculatorArgs {
     /// The operation to perform: "mul", "avg", "sum", "sub", "pow"
     pub op: String,
@@ -71,6 +72,31 @@ impl Tool for Calculator {
     }
 }
 
+pub struct Clock;
+
+impl Tool for Clock {
+    fn name(&self) -> String {
+        "clock".to_string()
+    }
+
+    fn description(&self) -> String {
+        "Retrieve the current system time and date.".to_string()
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        })
+    }
+
+    fn execute(&self, _args: Value) -> Result<String> {
+        use chrono::Local;
+        Ok(Local::now().to_rfc3339())
+    }
+}
+
 pub struct ToolRegistry {
     pub tools: Vec<Box<dyn Tool>>,
 }
@@ -78,15 +104,14 @@ pub struct ToolRegistry {
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
-            tools: vec![Box::new(Calculator)],
+            tools: vec![Box::new(Calculator), Box::new(Clock)],
         }
     }
 
     pub fn get_system_prompt(&self) -> String {
-        let mut prompt =
-            "You are a helpful assistant with access to the following tools:\n\n".to_string();
+        let mut prompt = "You are a helpful assistant with access to these tools:\n\n".to_string();
         for tool in &self.tools {
-            let schema = serde_json::to_string_pretty(&tool.schema()).unwrap();
+            let schema = serde_json::to_string(&tool.schema()).unwrap();
             prompt.push_str(&format!(
                 "ID: {}\nDescription: {}\nSchema: {}\n\n",
                 tool.name(),
@@ -94,8 +119,8 @@ impl ToolRegistry {
                 schema
             ));
         }
-        prompt.push_str("To call a tool, you MUST use the exact format: <call:tool_id>{\"arg1\": \"val1\"}</call>\n");
-        prompt.push_str("Example:\nUser: Multiply 5 and 10\nAssistant: <thought>I need to multiply 5 and 10.</thought><call:calculator>{\"op\": \"mul\", \"a\": 5, \"b\": 10}</call>\n");
+        prompt.push_str("To use a tool, write exactly: <call:tool_id>{\"arg\": \"val\"}</call>\n");
+        prompt.push_str("Example:\nUser: What is 5 * 10?\nAssistant: <thought>I will multiply these numbers.</thought><call:calculator>{\"op\": \"mul\", \"a\": 5, \"b\": 10}</call>\n");
         prompt
     }
 
