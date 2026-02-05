@@ -1,4 +1,4 @@
-use candle_core::{D, DType, Device, Tensor};
+use candle_core::{D, Device, Tensor};
 use candle_nn::{
     Init, Linear, Module, VarBuilder, linear,
     ops::{silu, softmax},

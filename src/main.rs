@@ -1,4 +1,5 @@
 mod model;
+mod tools;
 mod training;
 use std::io::BufRead;
 
@@ -152,19 +153,26 @@ fn infer_mode(
     cfg: &Config,
     prompt: &str,
 ) -> anyhow::Result<()> {
-    let prompt = format!(
-        "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-        prompt
+    let registry = tools::ToolRegistry::new();
+    let system_prompt = registry.get_system_prompt();
+
+    let full_prompt = format!(
+        "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+        system_prompt, prompt
     );
-    println!("Starting inference with prompt: \"{}\"", prompt);
-    let encoding = tokenizer.encode(prompt, true).map_err(anyhow::Error::msg)?;
-    let mut current_tokens = encoding.get_ids().to_vec();
+    println!("Starting inference with full prompt:\n{}", full_prompt);
+    let encoded = tokenizer
+        .encode(full_prompt, true)
+        .map_err(anyhow::Error::msg)?;
+    let mut current_tokens = encoded.get_ids().to_vec();
 
     let mut cache = crate::model::Cache::new(cfg.n_layers);
     let mut pos = 0;
 
     println!("Response:\n\n");
-    for _i in 0..200 {
+    let mut raw_response = String::new();
+
+    for _i in 0..500 {
         let input = {
             let input_ids = if pos == 0 {
                 current_tokens.as_slice()
@@ -176,7 +184,19 @@ fn infer_mode(
 
         let logits = model.forward(&input, pos, &mut cache)?;
         let last_logit = logits.i((0, logits.dim(1)? - 1, ..))?;
-        let next_token = last_logit.argmax(0)?.to_scalar::<u32>()?;
+
+        // Temperature Sampling
+        let temp = 0.1f64;
+        let next_token = if temp <= 0.0 {
+            last_logit.argmax(0)?.to_scalar::<u32>()?
+        } else {
+            let prs = candle_nn::ops::softmax(&(&last_logit / temp)?, 0)?;
+            let prs = prs.to_vec1::<f32>()?;
+            let mut rng = rand::thread_rng();
+            let dist = rand::distributions::WeightedIndex::new(&prs).map_err(anyhow::Error::msg)?;
+            use rand::prelude::Distribution;
+            dist.sample(&mut rng) as u32
+        };
 
         pos += input.dim(1)?;
         current_tokens.push(next_token);
@@ -186,9 +206,48 @@ fn infer_mode(
             .map_err(anyhow::Error::msg)?;
         print!("{}", text);
         std::io::Write::flush(&mut std::io::stdout())?;
+        raw_response.push_str(&text);
+
+        // Tool Calling Logic
+        if raw_response.contains("</call>") {
+            let call_start = raw_response.find("<call").unwrap();
+            let call_end = raw_response.find("</call>").unwrap() + 7;
+            let call_tag = &raw_response[call_start..call_end];
+
+            println!("\n[DETECTED CALL: {}]", call_tag);
+
+            // Extract ID and JSON: <call:id>{...}</call>
+            if let Some(id_start) = call_tag.find(':') {
+                if let Some(id_end) = call_tag.find('>') {
+                    let tool_id = &call_tag[id_start + 1..id_end];
+                    if let Some(json_start) = call_tag.find('{') {
+                        if let Some(json_end) = call_tag.rfind('}') {
+                            let json_str = &call_tag[json_start..=json_end];
+                            let result = match registry.execute(tool_id, json_str) {
+                                Ok(res) => format!("\n<result>{}</result>\n", res),
+                                Err(e) => format!("\n<result>Error: {}</result>\n", e),
+                            };
+
+                            print!("{}", result);
+                            raw_response.clear(); // Reset buffer for next thought
+
+                            // Tokenize result and feed back
+                            let res_tokens =
+                                tokenizer.encode(result, true).map_err(anyhow::Error::msg)?;
+                            for token in res_tokens.get_ids() {
+                                let input = Tensor::new(&[*token], &Device::Cpu)?.unsqueeze(0)?;
+                                model.forward(&input, pos, &mut cache)?;
+                                pos += 1;
+                                current_tokens.push(*token);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
 
         // Buffer the text to handle split tokens (e.g. < | im | _ | end | >)
-        // Re-decode the last few tokens to ensure we catch boundary crossings
         let start_check = std::cmp::max(0, current_tokens.len() as i32 - 10) as usize;
         let suffix_tokens = &current_tokens[start_check..];
         let suffix_text = tokenizer
