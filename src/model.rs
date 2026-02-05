@@ -1,8 +1,73 @@
-use candle_core::{D, Device, Tensor};
+use candle_core::{D, DType, Device, Tensor};
 use candle_nn::{
-    Linear, Module, VarBuilder,
+    Init, Linear, Module, VarBuilder, linear,
     ops::{silu, softmax},
 };
+
+pub struct LoraConfig {
+    pub rank: usize,
+    pub alpha: f64,
+}
+
+#[derive(Clone)]
+pub struct LoraLinear {
+    pub old: candle_nn::Linear,
+    pub a: Option<Linear>,
+    pub b: Option<Linear>,
+    pub scale: f64,
+}
+
+impl LoraLinear {
+    pub fn new(dims: (usize, usize), vb: VarBuilder) -> candle_core::Result<LoraLinear> {
+        return Ok(LoraLinear {
+            old: linear::linear_no_bias(dims.0, dims.1, vb.clone())?,
+            a: None,
+            b: None,
+            scale: 1.0,
+        });
+    }
+
+    pub fn new_lora(
+        dims: (usize, usize),
+        cfg: &Option<LoraConfig>,
+        vb: VarBuilder,
+    ) -> candle_core::Result<LoraLinear> {
+        if let Some(cfg) = cfg {
+            let scale = cfg.alpha / cfg.rank as f64;
+            let a = vb.pp("lora_a").get_with_hints(
+                (cfg.rank, dims.0),
+                "weight",
+                Init::Randn {
+                    mean: 0.0,
+                    stdev: 1.0 / (cfg.rank as f64).sqrt(),
+                },
+            )?;
+            let b =
+                vb.pp("lora_b")
+                    .get_with_hints((dims.1, cfg.rank), "weight", Init::Const(0.0))?;
+            return Ok(LoraLinear {
+                old: linear::linear_no_bias(dims.0, dims.1, vb.clone())?,
+                a: Some(Linear::new(a, None)),
+                b: Some(Linear::new(b, None)),
+                scale,
+            });
+        } else {
+            return LoraLinear::new(dims, vb);
+        }
+    }
+
+    pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        if let (Some(a), Some(b)) = (self.a.as_ref(), self.b.as_ref()) {
+            let res = self.old.forward(x)?;
+            let lora = a.forward(x)?;
+            let lora = b.forward(&lora)?;
+            let lora = lora * self.scale;
+            return res + lora;
+        } else {
+            return self.old.forward(x);
+        }
+    }
+}
 
 pub struct Cache {
     pub kv: Vec<Option<(Tensor, Tensor)>>,
@@ -97,18 +162,30 @@ impl Block {
 
 #[derive(Clone)]
 pub struct MLP {
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
+    gate_proj: LoraLinear,
+    up_proj: LoraLinear,
+    down_proj: LoraLinear,
 }
 
 impl MLP {
     pub fn new(cfg: &Config, vb: VarBuilder) -> candle_core::Result<MLP> {
         let dim = cfg.dim;
         return Ok(MLP {
-            gate_proj: candle_nn::linear_no_bias(dim, cfg.intermediate_size, vb.pp("gate_proj"))?,
-            up_proj: candle_nn::linear_no_bias(dim, cfg.intermediate_size, vb.pp("up_proj"))?,
-            down_proj: candle_nn::linear_no_bias(cfg.intermediate_size, dim, vb.pp("down_proj"))?,
+            gate_proj: LoraLinear::new_lora(
+                (dim, cfg.intermediate_size),
+                &cfg.lora,
+                vb.pp("gate_proj"),
+            )?,
+            up_proj: LoraLinear::new_lora(
+                (dim, cfg.intermediate_size),
+                &cfg.lora,
+                vb.pp("up_proj"),
+            )?,
+            down_proj: LoraLinear::new_lora(
+                (cfg.intermediate_size, dim),
+                &cfg.lora,
+                vb.pp("down_proj"),
+            )?,
         });
     }
 
@@ -124,10 +201,10 @@ impl MLP {
 
 #[derive(Clone)]
 pub struct Attention {
-    wq: Linear, // create Query
-    wk: Linear, // create Key
-    wv: Linear, // create Value
-    wo: Linear, // combine heads back
+    wq: LoraLinear, // create Query
+    wk: LoraLinear, // create Key
+    wv: LoraLinear, // create Value
+    wo: LoraLinear, // combine heads back
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
@@ -142,16 +219,29 @@ pub struct Config {
     pub vocab_size: usize, // How many tokens are in our tokenizer
     pub max_seq_len: usize,
     pub intermediate_size: usize,
+    pub lora: Option<LoraConfig>,
 }
 
 impl Attention {
     pub fn new(cfg: &Config, vb: VarBuilder) -> candle_core::Result<Self> {
         let head_dim = cfg.dim / cfg.n_heads;
 
-        let wq = candle_nn::linear_no_bias(cfg.dim, cfg.n_heads * head_dim, vb.pp("q_proj"))?;
-        let wk = candle_nn::linear_no_bias(cfg.dim, cfg.n_kv_heads * head_dim, vb.pp("k_proj"))?;
-        let wv = candle_nn::linear_no_bias(cfg.dim, cfg.n_kv_heads * head_dim, vb.pp("v_proj"))?;
-        let wo = candle_nn::linear_no_bias(cfg.dim, cfg.dim, vb.pp("o_proj"))?;
+        let wq = LoraLinear::new_lora(
+            (cfg.dim, cfg.n_heads * head_dim),
+            &cfg.lora,
+            vb.pp("q_proj"),
+        )?;
+        let wk = LoraLinear::new_lora(
+            (cfg.dim, cfg.n_kv_heads * head_dim),
+            &cfg.lora,
+            vb.pp("k_proj"),
+        )?;
+        let wv = LoraLinear::new_lora(
+            (cfg.dim, cfg.n_kv_heads * head_dim),
+            &cfg.lora,
+            vb.pp("v_proj"),
+        )?;
+        let wo = LoraLinear::new_lora((cfg.dim, cfg.dim), &cfg.lora, vb.pp("o_proj"))?;
 
         Ok(Self {
             wq,
@@ -311,15 +401,11 @@ pub struct RMSNorm {
 
 pub struct RMSNormProps {
     eps: f32,
-    device: candle_core::Device,
 }
 
 impl Default for RMSNormProps {
     fn default() -> Self {
-        return RMSNormProps {
-            eps: 1e-5f32,
-            device: candle_core::Device::Cpu,
-        };
+        return RMSNormProps { eps: 1e-5f32 };
     }
 }
 

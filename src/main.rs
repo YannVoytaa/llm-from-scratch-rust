@@ -1,9 +1,11 @@
 mod model;
 mod training;
+use std::io::BufRead;
+
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Optimizer, VarBuilder};
 
-use crate::model::{Config, Model};
+use crate::model::{Config, LoraConfig, Model};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -17,6 +19,10 @@ fn main() -> anyhow::Result<()> {
         vocab_size: 49152,
         max_seq_len: 2048,
         intermediate_size: 1536,
+        lora: Some(LoraConfig {
+            rank: 8,
+            alpha: 16.0,
+        }),
     };
 
     // 1. Setup Trainable Weights (VarMap)
@@ -67,6 +73,11 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct TrainingExample {
+    text: String,
+}
+
 fn train_mode(
     model: &Model,
     varmap: &candle_nn::VarMap,
@@ -76,22 +87,35 @@ fn train_mode(
     println!("Starting targeted stop-token training...");
 
     // Examples that end with <|im_end|> (ID 2)
-    let train_set = [
-        "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\nHi there! How can I help you today?<|im_end|>",
-        "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n2 + 2 is 4.<|im_end|>",
-        "<|im_start|>user\nStop generating.<|im_end|>\n<|im_start|>assistant\nUnderstood, I will stop now.<|im_end|>",
-    ];
+    let file = std::fs::File::open("data.jsonl")?;
+    let reader = std::io::BufReader::new(file);
+    let mut train_dataset = Vec::new();
+    for line in reader.lines() {
+        let example: TrainingExample = serde_json::from_str(&line?)?;
+        train_dataset.push(example.text);
+    }
 
     let params = candle_nn::ParamsAdamW {
         lr: 1e-5,
         ..Default::default()
     };
-    let mut opt = candle_nn::AdamW::new(varmap.all_vars(), params)?;
+    let trainable_params: Vec<_> = varmap
+        .data()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name.contains("lora_")) // Only LoRA!
+        .map(|(_, var)| var.clone())
+        .collect();
+    println!("Trainable params: {}", trainable_params.len());
+    let mut opt = candle_nn::AdamW::new(trainable_params, params)?;
 
     for epoch in 1..=10 {
         let mut total_loss = 0.0;
-        for &text in &train_set {
-            let encoding = tokenizer.encode(text, true).map_err(anyhow::Error::msg)?;
+        for text in &train_dataset {
+            let encoding = tokenizer
+                .encode(text.as_str(), true)
+                .map_err(anyhow::Error::msg)?;
             let ids = encoding.get_ids();
             if ids.len() < 2 {
                 continue;
@@ -113,7 +137,7 @@ fn train_mode(
         println!(
             "Epoch {}: Avg Loss = {:.4}",
             epoch,
-            total_loss / train_set.len() as f32
+            total_loss / train_dataset.len() as f32
         );
     }
 
