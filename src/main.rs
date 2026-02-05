@@ -1,7 +1,8 @@
 mod model;
 mod tools;
 mod training;
-use std::io::BufRead;
+use rayon::prelude::*;
+use std::{collections::HashMap, io::BufRead};
 
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Optimizer, VarBuilder};
@@ -10,11 +11,7 @@ use crate::model::{Config, LoraConfig, Model};
 
 // Device initialization
 fn get_device() -> Device {
-    if candle_core::utils::metal_is_available() {
-        Device::new_metal(0).unwrap()
-    } else {
-        Device::Cpu
-    }
+    Device::Cpu
 }
 
 fn main() -> anyhow::Result<()> {
@@ -50,22 +47,27 @@ fn main() -> anyhow::Result<()> {
     let base_path = "model.safetensors";
 
     if std::path::Path::new(base_path).exists() {
-        println!("Loading BASE weights...");
-        // varmap.load(base_path)?;
         println!("Loading BASE weights (with auto-casting)...");
         // We load and cast manually to handle BF16 -> F32 conversion for CPU
         let weights = candle_core::safetensors::load(base_path, &device)?;
+        let lora_weights = if std::path::Path::new(lora_path).exists() {
+            println!("Loading LoRA weights from {}...", lora_path);
+            candle_core::safetensors::load(lora_path, &device)?
+        } else {
+            println!(
+                "No LoRA weights found at {}. Using base weights only.",
+                lora_path
+            );
+            HashMap::new()
+        };
         let mut data = varmap.data().lock().unwrap();
         for (name, var) in data.iter_mut() {
             if let Some(tensor) = weights.get(name) {
                 var.set(&tensor.to_dtype(DType::F32)?)?;
+            } else if let Some(tensor) = lora_weights.get(name) {
+                var.set(&tensor.to_dtype(DType::F32)?)?;
             }
         }
-
-        // if std::path::Path::new(lora_path).exists() {
-        // println!("Overlaying LoRA weights from {}...", lora_path);
-        // varmap.load(lora_path)?;
-        // }
     } else {
         anyhow::bail!(
             "Base weights not found at {}. Please provide model.safetensors",
@@ -136,6 +138,25 @@ fn train_mode(
         train_dataset.push(example.text);
     }
 
+    println!("Pre-tokenizing dataset with Rayon...");
+    let pretokenized_data: Vec<(Vec<u32>, Vec<u32>)> = train_dataset
+        .par_iter()
+        .filter_map(|text| {
+            let encoding = tokenizer.encode(text.as_str(), true).ok()?;
+            let ids = encoding.get_ids();
+            if ids.len() < 2 {
+                return None;
+            }
+            let input_ids = ids[0..ids.len() - 1].to_vec();
+            let target_ids = ids[1..ids.len()].to_vec();
+            Some((input_ids, target_ids))
+        })
+        .collect();
+    println!(
+        "Pre-tokenization complete. Training on {} examples.",
+        pretokenized_data.len()
+    );
+
     let params = candle_nn::ParamsAdamW {
         lr: 1e-5,
         ..Default::default()
@@ -154,20 +175,9 @@ fn train_mode(
     let start = std::time::Instant::now();
     for epoch in 1..=10 {
         let mut total_loss = 0.0;
-        for text in &train_dataset {
-            let encoding = tokenizer
-                .encode(text.as_str(), true)
-                .map_err(anyhow::Error::msg)?;
-            let ids = encoding.get_ids();
-            if ids.len() < 2 {
-                continue;
-            }
-
-            let input_ids = &ids[0..ids.len() - 1];
-            let target_ids = &ids[1..ids.len()];
-
-            let input_tensor = Tensor::new(input_ids, device)?.unsqueeze(0)?;
-            let target_tensor = Tensor::new(target_ids, device)?.unsqueeze(0)?;
+        for (input_ids, target_ids) in &pretokenized_data {
+            let input_tensor = Tensor::new(input_ids.as_slice(), device)?.unsqueeze(0)?;
+            let target_tensor = Tensor::new(target_ids.as_slice(), device)?.unsqueeze(0)?;
 
             let mut train_cache = crate::model::Cache::new(cfg.n_layers);
             let logits = model.forward(&input_tensor, 0, &mut train_cache)?;
