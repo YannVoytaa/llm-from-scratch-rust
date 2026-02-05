@@ -20,6 +20,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     // 1. Setup Trainable Weights (VarMap)
+    // Note: Use F32 because BF16 matmul is not supported on most CPUs in Candle.
     let mut varmap = candle_nn::VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
 
@@ -29,14 +30,23 @@ fn main() -> anyhow::Result<()> {
     // 3. Load weights (Prefer trained if exists, else base)
     let trained_path = "model_trained.safetensors";
     let base_path = "model.safetensors";
-    let path_to_load = if std::path::Path::new(trained_path).exists() {
+
+    if std::path::Path::new(trained_path).exists() {
         println!("Loading TRAINED weights from {}...", trained_path);
-        trained_path
+        varmap.load(trained_path)?;
     } else {
-        println!("Loading BASE weights from {}...", base_path);
-        base_path
-    };
-    varmap.load(path_to_load)?;
+        println!("Loading BASE weights (with auto-casting)...");
+        // We load and cast manually to handle BF16 -> F32 conversion for CPU
+        let weights = candle_core::safetensors::load(base_path, &Device::Cpu)?;
+        let mut data = varmap.data().lock().unwrap();
+        for (name, var) in data.iter_mut() {
+            if let Some(tensor) = weights.get(name) {
+                let tensor = tensor.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+                var.set(&tensor)?;
+            }
+        }
+    }
+    println!("Weights loaded successfully.");
 
     // 4. Load Tokenizer
     let tokenizer =
@@ -118,6 +128,10 @@ fn infer_mode(
     cfg: &Config,
     prompt: &str,
 ) -> anyhow::Result<()> {
+    let prompt = format!(
+        "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+        prompt
+    );
     println!("Starting inference with prompt: \"{}\"", prompt);
     let encoding = tokenizer.encode(prompt, true).map_err(anyhow::Error::msg)?;
     let mut current_tokens = encoding.get_ids().to_vec();
@@ -125,6 +139,7 @@ fn infer_mode(
     let mut cache = crate::model::Cache::new(cfg.n_layers);
     let mut pos = 0;
 
+    println!("Response:\n\n");
     for _i in 0..200 {
         let input = {
             let input_ids = if pos == 0 {
@@ -148,7 +163,15 @@ fn infer_mode(
         print!("{}", text);
         std::io::Write::flush(&mut std::io::stdout())?;
 
-        if next_token == 0 || next_token == 2 || text.contains("<|im_end|>") {
+        // Buffer the text to handle split tokens (e.g. < | im | _ | end | >)
+        // Re-decode the last few tokens to ensure we catch boundary crossings
+        let start_check = std::cmp::max(0, current_tokens.len() as i32 - 10) as usize;
+        let suffix_tokens = &current_tokens[start_check..];
+        let suffix_text = tokenizer
+            .decode(suffix_tokens, true)
+            .map_err(anyhow::Error::msg)?;
+
+        if next_token == 0 || next_token == 2 || suffix_text.contains("<|im_end|>") {
             println!("\n[STOPPED]");
             break;
         }
