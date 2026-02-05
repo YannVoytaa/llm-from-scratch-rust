@@ -97,6 +97,50 @@ impl Tool for Clock {
     }
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PythonArgs {
+    /// The Python code to execute
+    pub code: String,
+}
+
+pub struct Python;
+
+impl Tool for Python {
+    fn name(&self) -> String {
+        "python".to_string()
+    }
+
+    fn description(&self) -> String {
+        "Execute Python code and return the output. Use this for complex logic, math, or data processing."
+            .to_string()
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::to_value(schema_for!(PythonArgs)).unwrap()
+    }
+
+    fn execute(&self, args: Value) -> Result<String> {
+        let args: PythonArgs = serde_json::from_value(args)?;
+        use std::process::Command;
+
+        let output = Command::new("python3").arg("-c").arg(&args.code).output()?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+        if output.status.success() {
+            if stdout.is_empty() && !stderr.is_empty() {
+                Ok(format!("Warning: No stdout, but stderr:\n{}", stderr))
+            } else {
+                Ok(stdout)
+            }
+        } else {
+            Ok(format!("Error:\n{}", stderr))
+        }
+    }
+}
+
 pub struct ToolRegistry {
     pub tools: Vec<Box<dyn Tool>>,
 }
@@ -104,7 +148,7 @@ pub struct ToolRegistry {
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
-            tools: vec![Box::new(Calculator), Box::new(Clock)],
+            tools: vec![Box::new(Calculator), Box::new(Clock), Box::new(Python)],
         }
     }
 
@@ -119,7 +163,7 @@ impl ToolRegistry {
                 schema
             ));
         }
-        prompt.push_str("To use a tool, write exactly: <call:tool_id>{\"arg\": \"val\"}</call>\n");
+        prompt.push_str("To use a tool, write exactly: <call:[ID]>{\"arg\": \"val\"}</call>\n");
         prompt.push_str("Example:\nUser: What is 5 * 10?\nAssistant: <thought>I will multiply these numbers.</thought><call:calculator>{\"op\": \"mul\", \"a\": 5, \"b\": 10}</call>\n");
         prompt
     }

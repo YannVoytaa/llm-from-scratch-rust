@@ -213,6 +213,7 @@ pub struct Attention {
 
 pub struct Config {
     pub dim: usize, // Hidden size
+    pub device: Device,
     pub n_layers: usize,
     pub n_heads: usize,    // Number of Query heads
     pub n_kv_heads: usize, // Number of Key/Value heads (for GQA)
@@ -251,7 +252,7 @@ impl Attention {
             n_heads: cfg.n_heads,
             n_kv_heads: cfg.n_kv_heads,
             head_dim,
-            rope: RotaryEmbedding::new(head_dim, cfg.max_seq_len, &Device::Cpu)?,
+            rope: RotaryEmbedding::new(head_dim, cfg.max_seq_len, &cfg.device)?,
         })
     }
 
